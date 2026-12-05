@@ -50,6 +50,7 @@ openclaw mcp probe plecs --json
 | plecs_analyze | plecs.analyze |
 | plecs_scope | plecs.scope |
 | plecs_codegen | plecs.codegen |
+| plecs_rms | plecs.simulate (wrapper) |
 
 ## Env vars
 
