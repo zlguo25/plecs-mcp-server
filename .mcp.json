@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "plecs": {
+      "command": "node",
+      "args": ["server.js"],
+      "env": {
+        "PLECS_HOST": "localhost",
+        "PLECS_PORT": "1080"
+      }
+    }
+  }
+}

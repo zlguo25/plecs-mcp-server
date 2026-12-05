@@ -36,6 +36,24 @@ openclaw mcp doctor plecs --probe
 openclaw mcp probe plecs --json
 ```
 
+## Use with Claude Code
+
+This repo ships a `.mcp.json`, so Claude Code can load the server directly:
+
+```bash
+# from this repo's root
+claude mcp add plecs --scope project -- node server.js
+# or use the committed .mcp.json
+claude mcp list   # confirm "plecs" is loaded
+claude mcp check plecs
+```
+
+A reusable **skill** (workflow for simulating without parsing `.plecs` files) lives in
+`skills/plecs-mcp-simulation/` — `SKILL.md` is in the shared `SKILL.md` + YAML-frontmatter
+format, so it works in Claude Code (`~/.claude/skills/` or a project `.claude/skills/`) as
+well as OpenClaw. The bundled `scripts/read_outputs.py` reads RMS/max/min directly over
+XML-RPC (no MCP layer) for large models that would otherwise truncate MCP responses.
+
 ## Tools exposed
 
 | Tool | PLECS RPC |
