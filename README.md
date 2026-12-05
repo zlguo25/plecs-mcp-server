@@ -70,6 +70,27 @@ XML-RPC (no MCP layer) for large models that would otherwise truncate MCP respon
 | plecs_codegen | plecs.codegen |
 | plecs_rms | plecs.simulate (wrapper) |
 
+## Token efficiency
+
+PLECS raw waveforms are huge: a 0.03 s run is ~293k points × 6 channels = ~1.76M floats
+(≈ 20–34 MB JSON, ≈ 8M tokens), and **no XML-RPC option can compress or decimate the output**
+(`OutputFormat` only accepts `Plain`; `Decimation` / `OutputTimeStep` / `MaxStep` are ignored).
+So never hand raw waveforms to the model:
+
+- Use **`plecs_rms`** for RMS/mean/min/max — it computes locally inside the MCP process and returns only
+  `{rms, mean, min, max, minTime, maxTime, points}` per channel (tens of tokens). Since v0.4.0 it also
+  returns min/max, so you never need to pull the raw array just for extrema.
+- For other post-processing (FFT/THD/custom), run a local script via `exec` (see
+  `skills/plecs-mcp-simulation/scripts/read_outputs.py`) and print only the summary.
+- `plecs_get` strips the ~5 MB `SystemState` blobs by default when dumping all params; pass `full=true`
+  only if you really need them. Prefer `param=<name>` to read a single parameter.
+- `plecs_get_model_tree` returns a compact `[{path,kind,type}]` list by default (~5k tokens vs ~250k for
+  the raw tree); pass `compact=false` only when debugging. It needs the **absolute** `.plecs` path.
+- `plecs_status` accepts `summary=true` and `includeLibraries=false` for a leaner payload.
+- Large results are serialized compact (no indentation); small ones stay pretty.
+
+Measured: `getModelTree` 46× smaller; raw waveform → `plecs_rms` summary ≈ 150,000× smaller.
+
 ## Env vars
 
 - `PLECS_HOST` (default `localhost`)

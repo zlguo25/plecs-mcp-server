@@ -57,9 +57,9 @@ description: "PLECS MCP 仿真：无需解析.plecs文件，加载模型/发现o
 
 返回每通道 `{rms, mean, points}`；通道键 `"0".."N-1"` 对应 outport Index 1..N。
 
-### 7. 读取 max/min（plecs_rms 不返回这两项）
+### 7. 读取 max/min
 
-`plecs_rms` 只返回 rms + mean。需要 max/min 时：
+`plecs_rms`（server v0.4.0+）已在返回中直接给出 `min/max/minTime/maxTime`（max/min 取原始波形极值），**优先用它，无需再拉原始波形**。若需更细粒度或其它统计：
 - `plecs_simulate`（`OutputFormat: "Plain"`）返回 `{Time, Values}`，在窗口内对每个 `Values[ch]` 取 `max()/min()`。
 - ⚠️ 大模型返回会被 MCP 层截断。此时用 **XML-RPC 直连**（见下方脚本），调用 `plecs.simulate` 后本地计算。
 
@@ -85,6 +85,20 @@ description: "PLECS MCP 仿真：无需解析.plecs文件，加载模型/发现o
 3. **大返回被截断**：`getModelTree`/`simulate` 结果过大时，改用 XML-RPC 直连（Python `xmlrpc.client` 或 node `@foxglove/xmlrpc`）到 `http://localhost:1080/RPC2`。
 4. **通道顺序 = outport Index 顺序**：channel "0" 对应 Index 1。
 5. **1:1 变压器两侧电流相同属正常**（如 Tpri/Tsec 同值），非 bug。
+
+## Token 节省（重要）
+
+PLECS 原始波形极大：**0.03s 就有约 29 万点 × 6 通道 = 176 万浮点（JSON 约 20–34 MB，约 800 万 token）**，且 XML-RPC **没有任何选项能压缩/降采样输出**（`OutputFormat` 只接受 `Plain`，`Decimation`/`OutputTimeStep`/`MaxStep` 全被忽略）。所以绝不要把原始波形交给大模型：
+
+1. **RMS/均值/max/min 全部用 `plecs_rms`** — 它在 MCP 进程内本地计算，原始数据不进 LLM，只回每通道 `{rms, mean, min, max, minTime, maxTime, points}`（几十 token）。
+2. **其它后处理（FFT/THD/自定义）** — 用 `exec` 跑本地脚本（`scripts/read_outputs.py` 模式），只 print 摘要。
+3. **`plecs_simulate` 慎用** — 仅在小模型且确实需要原始波形时用；大模型返回数千万字符，必然截断/爆 token。
+4. **`plecs_get` 取全部参数时默认已剥离 `SystemState` 等 base64 大块（约 5MB）**；需要时传 `full=true`。尽量用 `param=` 精确取单个参数。
+5. **`plecs_get_model_tree` 默认返回紧凑路径列表**（约 5k token，仅 component/subsystem/Output 节点）；原始树约 25 万 token，仅调试时用 `compact=false`。注意需传 `.plecs` **绝对路径**。
+6. **`plecs_status` 用 `summary=true` + `includeLibraries=false`** 精简输出。
+7. 大结果会自动紧凑序列化（不缩进），小结果仍美化。
+
+实测压缩比：`getModelTree` 46×；原始波形 → `plecs_rms` 摘要约 15 万×。
 
 ## 关键红线
 

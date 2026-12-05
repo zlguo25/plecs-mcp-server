@@ -30,7 +30,9 @@ function rpc(method, params = []) {
 }
 
 function json(v) {
-  return JSON.stringify(v, null, 2);
+  const compact = JSON.stringify(v);
+  // Keep small payloads pretty; emit large ones compact to save tokens.
+  return compact.length <= 4000 ? JSON.stringify(v, null, 2) : compact;
 }
 
 // Parse a JSON string into an object; on failure return a fallback.
@@ -77,7 +79,7 @@ function rmsFromVarStep(t, v, tStart, tEnd, fs) {
   return { rms: Math.sqrt(sum2 / n), mean: sum / n, points: n };
 }
 
-const server = new McpServer({ name: "plecs-mcp", version: "0.3.0" });
+const server = new McpServer({ name: "plecs-mcp", version: "0.4.0" });
 
 // Run a tool and always return a clean text result (never throw).
 async function tool(fn) {
@@ -96,10 +98,21 @@ server.registerTool(
   "plecs_status",
   {
     description:
-      "Check connection to PLECS. Calls plecs.statistics() to return the PLECS version and the list of currently open models. Use this first to confirm PLECS is running with its RPC interface enabled.",
-    inputSchema: {},
+      "Check connection to PLECS. Calls plecs.statistics() to return the PLECS version and the list of currently open models. Use this first to confirm PLECS is running with its RPC interface enabled. Options: summary=true returns only {id,state,library} per model; includeLibraries=false hides library models.",
+    inputSchema: {
+      summary: z.boolean().optional().describe("Default false. true = version + per-model {id,state,library} only (token-lean)"),
+      includeLibraries: z.boolean().optional().describe("Default true. false = omit library models"),
+    },
   },
-  async () => tool(async () => ({ statistics: await rpc("plecs.statistics", []) }))
+  async ({ summary, includeLibraries }) =>
+    tool(async () => {
+      const st = await rpc("plecs.statistics", []);
+      if (!summary && includeLibraries !== false) return { statistics: st };
+      const models = (st.models || [])
+        .filter((m) => includeLibraries !== false || !m.library)
+        .map((m) => (summary ? { id: m.id, state: m.state, library: !!m.library } : m));
+      return { statistics: { ...st, models } };
+    })
 );
 
 server.registerTool(
@@ -150,9 +163,22 @@ server.registerTool(
     inputSchema: {
       path: z.string().describe("Component path, e.g. 'BuckConv/L1'"),
       param: z.string().optional().describe("Parameter name; empty = all"),
+      full: z.boolean().optional().describe("When dumping all params, include heavy SystemState blobs (default false)"),
     },
   },
-  async ({ path, param }) => tool(async () => await rpc("plecs.get", [path, param || ""]))
+  async ({ path, param, full }) =>
+    tool(async () => {
+      const res = await rpc("plecs.get", [path, param || ""]);
+      if (param || full || !res || typeof res !== "object" || Array.isArray(res)) return res;
+      const out = { ...res };
+      for (const k of ["SystemState", "StoredSystemState", "CodeGenInliningExceptions"]) {
+        if (k in out) {
+          const n = JSON.stringify(out[k]).length;
+          out[k] = `[omitted ${n} chars; pass full=true to include]`;
+        }
+      }
+      return out;
+    })
 );
 
 server.registerTool(
@@ -173,10 +199,39 @@ server.registerTool(
   "plecs_get_model_tree",
   {
     description:
-      "Get the component tree of an open model (plecs.getModelTree). Returns the hierarchy of subsystems and components. Useful to discover valid paths before calling plecs_get/plecs_set.",
-    inputSchema: { model: z.string().describe("Open model name") },
+      "Get the component tree of an open model (plecs.getModelTree). Needs the ABSOLUTE path of the .plecs file. By default returns a compact flat list [{path,kind,type}] that omits noisy property/parameter/connection nodes; pass compact=false for the raw ~1 MB tree. Use it to discover component paths and Output ports before plecs_get/plecs_set.",
+    inputSchema: {
+      model: z.string().describe("Absolute path to the .plecs file (getModelTree requires an absolute path)"),
+      compact: z.boolean().optional().describe("Default true: flat {path,kind,type} list. false: raw tree"),
+    },
   },
-  async ({ model }) => tool(async () => await rpc("plecs.getModelTree", [model]))
+  async ({ model, compact }) =>
+    tool(async () => {
+      const raw = await rpc("plecs.getModelTree", [model]);
+      if (compact === false) return raw;
+      let tree;
+      try {
+        const txt =
+          Buffer.isBuffer(raw) ? raw.toString("utf8")
+          : typeof raw === "string" ? raw
+          : raw && Array.isArray(raw.data) ? Buffer.from(raw.data).toString("utf8")
+          : JSON.stringify(raw);
+        tree = JSON.parse(txt);
+      } catch {
+        return raw;
+      }
+      const SKIP = new Set(["property", "parameter", "connection", "setting", "terminal", "scopePlot", "scopeFourierPlot"]);
+      const flat = [];
+      (function walk(node, prefix) {
+        const name = node.name ?? "";
+        const kind = node.kind ?? "";
+        const type = node.type ?? "";
+        const p = prefix ? prefix + "/" + name : name;
+        if (!SKIP.has(kind)) flat.push({ path: p, kind, type });
+        for (const c of node.children || []) walk(c, p);
+      })(tree, "");
+      return { count: flat.length, nodes: flat };
+    })
 );
 
 server.registerTool(
@@ -241,7 +296,7 @@ server.registerTool(
   "plecs_rms",
   {
     description:
-      "Run a time-domain simulation and compute accurate RMS + mean of each output channel. Uses uniform resampling (default 20x the switching frequency fsw) to reject the high-frequency switching spikes that inflate RMS when computed directly on raw variable-step solver data. One call: runs simulate internally and returns compact {rms, mean} per channel (no huge data dump).",
+      "Run a time-domain simulation and compute accurate RMS + mean of each output channel. Uses uniform resampling (default 20x the switching frequency fsw) to reject the high-frequency switching spikes that inflate RMS when computed directly on raw variable-step solver data. One call: runs simulate internally and returns compact {rms, mean, min, max, minTime, maxTime} per channel (no huge data dump).",
     inputSchema: {
       model: z.string().describe("Open model name"),
       opts: z.string().optional().describe("JSON simulation options, e.g. {\"ModelVars\":{\"Pref\":11000},\"TimeSpan\":0.12}"),
@@ -277,12 +332,31 @@ server.registerTool(
         if (!Fsw) Fsw = 70e3;
         Fs = (fs_mult ?? 20) * Fsw;
       }
+      // Window index bounds for raw min/max (extrema kept on the raw waveform).
+      let lo = 0;
+      while (lo < time.length && time[lo] < tStart) lo++;
+      let hi = time.length - 1;
+      while (hi >= 0 && time[hi] > tEnd) hi--;
       const channels = {};
       for (const ch of Object.keys(values)) {
         const arr = values[ch];
         if (!Array.isArray(arr) || arr.length < 2) continue;
         const r = rmsFromVarStep(time, arr, tStart, tEnd, Fs);
-        channels[ch] = { rms: Number(r.rms.toFixed(6)), mean: Number(r.mean.toFixed(6)), points: r.points };
+        let mn = Infinity, mx = -Infinity, mnT = null, mxT = null;
+        for (let i = lo; i <= hi; i++) {
+          const x = arr[i];
+          if (x < mn) { mn = x; mnT = time[i]; }
+          if (x > mx) { mx = x; mxT = time[i]; }
+        }
+        channels[ch] = {
+          rms: Number(r.rms.toFixed(6)),
+          mean: Number(r.mean.toFixed(6)),
+          min: Number(mn.toFixed(6)),
+          max: Number(mx.toFixed(6)),
+          minTime: mnT,
+          maxTime: mxT,
+          points: r.points,
+        };
       }
       return { fs: Fs, window: [tStart, tEnd], channels };
     })
